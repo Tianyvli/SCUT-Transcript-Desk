@@ -1,0 +1,41 @@
+[package]
+name = "scut-transcript-desk"
+version = "2.0.0"
+description = "SCUT 课次转写台 — 华南理工大学百步梯学堂课程语音转写桌面助手"
+authors = ["SCUT Transcript Desk"]
+edition = "2021"
+
+[lib]
+name = "scut_transcript_desk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "SCUT-Transcript-Desk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+futures = "0.3"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+url = "2"
+dirs = "6"
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

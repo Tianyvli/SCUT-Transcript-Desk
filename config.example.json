@@ -1,0 +1,10 @@
+{
+  "baseUrl": "https://video.jw.scut.edu.cn",
+  "tenantCode": "21",
+  "startDate": "2026-08-31",
+  "outputDir": "exports",
+  "loginUrl": "https://video.jw.scut.edu.cn/?tenant_code=21",
+  "theme": "system",
+  "sidebarCollapsed": false,
+  "concurrency": 5
+}
