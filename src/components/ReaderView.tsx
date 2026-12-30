@@ -3,6 +3,8 @@ import {
   Columns2,
   Copy,
   Download,
+  FileAudio,
+  FileStack,
   FileText,
   FolderOpen,
   Layers,
@@ -12,7 +14,7 @@ import {
   X
 } from 'lucide-react';
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { ExportedFileEntry, TranscriptDocument } from '../types';
+import type { AsrProgressPayload, ExportedFileEntry, TranscriptDocument } from '../types';
 import { formatBytes } from '../utils/format';
 import { cleanDuplicateLines, renderMarkdown, renderPlainText } from '../utils/transcript';
 
@@ -21,10 +23,15 @@ interface ReaderViewProps {
   activePath: string | null;
   document: TranscriptDocument | null;
   loadingDoc: boolean;
+  asrProgress: AsrProgressPayload;
+  taskRunning: boolean;
   onSelectFile: (relativePath: string) => void;
   onRefreshFiles: () => void;
+  onOpenLocalImport: () => void;
+  onCancelTask: () => void;
   onRevealInExplorer: (relativePath?: string | null) => void;
   onExportFormatted: (content: string, defaultName: string, ext: 'md' | 'txt') => void;
+  onExportCourseMerged: (courseTitle: string, relativePaths: string[]) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -48,10 +55,15 @@ export function ReaderView({
   activePath,
   document,
   loadingDoc,
+  asrProgress,
+  taskRunning,
   onSelectFile,
   onRefreshFiles,
+  onOpenLocalImport,
+  onCancelTask,
   onRevealInExplorer,
   onExportFormatted,
+  onExportCourseMerged,
   onNotify
 }: ReaderViewProps) {
   const [selectedCourse, setSelectedCourse] = useState<string>('__ALL__');
@@ -98,6 +110,11 @@ export function ReaderView({
     if (!q) return courseDirectories;
     return courseDirectories.filter((c) => c.courseTitle.toLowerCase().includes(q));
   }, [courseDirectories, courseFilter]);
+
+  const selectedCourseAllFiles = useMemo(() => {
+    if (selectedCourse === '__ALL__') return [];
+    return files.filter((f) => f.courseTitle === selectedCourse);
+  }, [files, selectedCourse]);
 
   const scopedFiles = useMemo(() => {
     const base =
@@ -166,6 +183,15 @@ export function ReaderView({
             <div className="reader-col-head">
               <h2>课程 ({courseDirectories.length})</h2>
               <div className="tree-head-actions">
+                <button
+                  type="button"
+                  className="icon-btn-subtle"
+                  title="导入本地音视频进行 AI 转写"
+                  disabled={taskRunning}
+                  onClick={onOpenLocalImport}
+                >
+                  <FileAudio size={14} />
+                </button>
                 <button
                   type="button"
                   className="icon-btn-subtle"
@@ -250,6 +276,25 @@ export function ReaderView({
               <span className="col-count-pill">{scopedFiles.length}</span>
             </div>
 
+            {selectedCourse !== '__ALL__' && selectedCourseAllFiles.length > 0 && (
+              <div className="merge-course-bar">
+                <button
+                  type="button"
+                  className="btn-xs merge-course-btn full"
+                  title={`将《${selectedCourse}》全部 ${selectedCourseAllFiles.length} 节课合并为一份 Markdown 文档`}
+                  onClick={() =>
+                    onExportCourseMerged(
+                      selectedCourse,
+                      selectedCourseAllFiles.map((f) => f.relativePath)
+                    )
+                  }
+                >
+                  <FileStack size={13.5} />
+                  <span>合并导出全课 MD ({selectedCourseAllFiles.length} 节)</span>
+                </button>
+              </div>
+            )}
+
             <div className="reader-tree-search">
               <Search size={13} />
               <input
@@ -307,6 +352,43 @@ export function ReaderView({
       )}
 
       <section className="reader-pane">
+        {asrProgress.running && (
+          <div className="reader-asr-strip">
+            <div className="asr-banner-top">
+              <div className="asr-banner-left">
+                <span className="asr-stage-pill">
+                  <Sparkles size={11.5} />
+                  AI 转写中
+                </span>
+                <span className="asr-banner-title">
+                  {asrProgress.currentTitle ? `${asrProgress.currentTitle} · ` : ''}
+                  {asrProgress.message}
+                </span>
+              </div>
+              <div className="asr-banner-right">
+                <span className="asr-percent">{asrProgress.percent}%</span>
+                <button type="button" className="btn-xs ghost" onClick={onCancelTask}>
+                  取消
+                </button>
+              </div>
+            </div>
+            <div className="progress-track">
+              <div
+                className="progress-fill ai-fill"
+                style={{ width: `${Math.max(4, asrProgress.percent)}%` }}
+              />
+            </div>
+            {asrProgress.prefetchMessage && (
+              <div className="asr-prefetch-line">
+                <span className="asr-prefetch-pill">后台预提取</span>
+                <span className="asr-prefetch-text" title={asrProgress.prefetchTitle || ''}>
+                  {asrProgress.prefetchTitle ? `${asrProgress.prefetchTitle} · ` : ''}
+                  {asrProgress.prefetchMessage}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
         {!activePath ? (
           <div className="empty-state">
             <FileText size={32} strokeWidth={1.6} />

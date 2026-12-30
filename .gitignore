@@ -3,6 +3,8 @@
 .webview-data/
 exports/
 state/
+tools/
+models/
 config.json
 
 # Archived legacy prototype & compiled binaries

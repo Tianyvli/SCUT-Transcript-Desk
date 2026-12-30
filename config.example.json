@@ -6,5 +6,20 @@
   "loginUrl": "https://video.jw.scut.edu.cn/?tenant_code=21",
   "theme": "system",
   "sidebarCollapsed": false,
-  "concurrency": 5
+  "concurrency": 5,
+  "pptGlobalDedup": false,
+  "pptVideoIntervalSecs": 5,
+  "asr": {
+    "engine": "local",
+    "localModelId": "belle-large-v3-zh-punct-q8_0",
+    "useGpu": true,
+    "asrConcurrency": 2,
+    "language": "zh",
+    "initialPrompt": "以下是华南理工大学课堂讲授内容，请使用简体中文和规范标点符号，保留专业英文术语。",
+    "cloudProvider": "siliconflow",
+    "cloudBaseUrl": "https://api.siliconflow.cn/v1",
+    "cloudApiKey": "",
+    "cloudModel": "FunAudioLLM/SenseVoiceSmall",
+    "cloudChunkSeconds": 600
+  }
 }

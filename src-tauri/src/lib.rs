@@ -1,16 +1,20 @@
 pub mod api;
+pub mod asr;
 pub mod auth;
 pub mod exporter;
 pub mod models;
+pub mod ppt;
 pub mod storage;
 pub mod sync;
 
 use crate::exporter::{load_manifest, parse_transcript_document};
 use crate::models::{
-    today_shanghai, AppConfig, AuthStatus, BootstrapInfo, CourseSession, ExportedFileEntry,
-    TranscriptDocument,
+    today_shanghai, AppConfig, AsrEnvironmentStatus, AuthStatus, BootstrapInfo, CourseSession,
+    ExportedFileEntry, MergePdfResult, TranscriptDocument,
 };
-use crate::storage::{resolve_safe_relative_txt, AppPaths};
+use crate::storage::{
+    resolve_safe_relative_file, resolve_safe_relative_pdf, resolve_safe_relative_txt, AppPaths,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -34,10 +38,13 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub is_first_run: Arc<AtomicBool>,
     pub cookie_header: Arc<RwLock<Option<String>>>,
+    pub play_auth_user: Arc<RwLock<Option<api::PlayAuthUser>>>,
     pub auth_status: Arc<RwLock<AuthStatus>>,
     pub cached_courses: Arc<RwLock<Vec<CourseSession>>>,
     pub task_running: Arc<AtomicBool>,
     pub cancel_flag: Arc<AtomicBool>,
+    pub download_running: Arc<AtomicBool>,
+    pub download_cancel_flag: Arc<AtomicBool>,
     pub login_mutex: Arc<Mutex<()>>,
 }
 
@@ -62,6 +69,8 @@ async fn save_config(
     mut config: AppConfig,
 ) -> Result<BootstrapInfo, String> {
     config.concurrency = config.effective_concurrency();
+    config.asr.asr_concurrency = config.asr.asr_concurrency.clamp(1, 4);
+    config.ppt_video_interval_secs = config.ppt_video_interval_secs.clamp(2, 30);
     state.paths.save_config(&config)?;
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.set_theme(resolve_tauri_theme(&config.theme));
@@ -99,6 +108,7 @@ async fn start_login(
 
 #[tauri::command]
 async fn logout(app: AppHandle, state: State<'_, AppState>) -> Result<AuthStatus, String> {
+    *state.play_auth_user.write().await = None;
     auth::logout(&app, &state).await
 }
 
@@ -145,6 +155,111 @@ async fn export_selected(
 #[tauri::command]
 async fn cancel_task(state: State<'_, AppState>) -> Result<(), String> {
     state.cancel_flag.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_asr_env_status(state: State<'_, AppState>) -> Result<AsrEnvironmentStatus, String> {
+    let config = state.config.read().await.clone();
+    Ok(state.paths.asr_env_status(&config.asr))
+}
+
+#[tauri::command]
+async fn download_asr_asset(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset: String,
+) -> Result<(), String> {
+    asr::spawn_download_asset(app, state.inner().clone(), asset)
+}
+
+#[tauri::command]
+async fn cancel_asr_download(state: State<'_, AppState>) -> Result<(), String> {
+    state.download_cancel_flag.store(true, Ordering::SeqCst);
+    Ok(())
+}
+
+#[tauri::command]
+async fn transcribe_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sessions: Vec<CourseSession>,
+) -> Result<(), String> {
+    asr::spawn_transcribe_sessions(app, state.inner().clone(), sessions).await
+}
+
+#[tauri::command]
+async fn transcribe_local_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    file_path: String,
+    course_title: String,
+    course_date: String,
+    sub_title: String,
+) -> Result<(), String> {
+    asr::spawn_transcribe_local_file(
+        app,
+        state.inner().clone(),
+        file_path,
+        course_title,
+        course_date,
+        sub_title,
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergePdfInputItem {
+    relative_path: String,
+    chapter_label: String,
+}
+
+#[tauri::command]
+async fn export_ppt_sessions(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    sessions: Vec<CourseSession>,
+    mode: String,
+) -> Result<(), String> {
+    ppt::spawn_export_ppt_sessions(app, state.inner().clone(), sessions, mode).await
+}
+
+#[tauri::command]
+async fn merge_course_ppt_pdfs(
+    state: State<'_, AppState>,
+    course_title: String,
+    items: Vec<MergePdfInputItem>,
+    target_path: String,
+) -> Result<MergePdfResult, String> {
+    let config = state.config.read().await.clone();
+    let output_dir = state.paths.resolve_output_dir(&config.output_dir);
+    let pairs: Vec<(String, String)> = items
+        .into_iter()
+        .map(|it| (it.relative_path, it.chapter_label))
+        .collect();
+    let dest = std::path::PathBuf::from(target_path);
+    tokio::task::spawn_blocking(move || {
+        ppt::merge_course_ppt_pdfs_sync(&output_dir, &course_title, pairs, &dest)
+    })
+    .await
+    .map_err(|e| format!("合并 PDF 任务异常：{e}"))?
+}
+
+#[tauri::command]
+async fn open_exported_pdf(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    let config = state.config.read().await.clone();
+    let output_dir = state.paths.resolve_output_dir(&config.output_dir);
+    let target = resolve_safe_relative_pdf(&output_dir, &relative_path)?;
+    let raw_path = target.to_string_lossy().to_string();
+    let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
+    Command::new("explorer.exe")
+        .arg(clean_path)
+        .spawn()
+        .map_err(|e| format!("无法用系统默认阅读器打开 PDF：{e}"))?;
     Ok(())
 }
 
@@ -255,6 +370,23 @@ async fn read_transcript(
 }
 
 #[tauri::command]
+async fn read_transcripts_batch(
+    state: State<'_, AppState>,
+    relative_paths: Vec<String>,
+) -> Result<Vec<TranscriptDocument>, String> {
+    let config = state.config.read().await.clone();
+    let output_dir = state.paths.resolve_output_dir(&config.output_dir);
+    let mut docs = Vec::with_capacity(relative_paths.len());
+    for relative_path in relative_paths {
+        let target = resolve_safe_relative_txt(&output_dir, &relative_path)?;
+        let raw = fs::read_to_string(&target)
+            .map_err(|e| format!("读取转写文本 {relative_path} 失败：{e}"))?;
+        docs.push(parse_transcript_document(relative_path, target, &raw));
+    }
+    Ok(docs)
+}
+
+#[tauri::command]
 async fn save_text_file(target_path: String, content: String) -> Result<(), String> {
     let path = Path::new(&target_path);
     if let Some(parent) = path.parent() {
@@ -273,7 +405,7 @@ async fn reveal_in_explorer(
     fs::create_dir_all(&output_dir).map_err(|e| format!("无法创建输出目录：{e}"))?;
 
     if let Some(rel) = relative_path.filter(|s| !s.trim().is_empty()) {
-        let target = resolve_safe_relative_txt(&output_dir, &rel)?;
+        let target = resolve_safe_relative_file(&output_dir, &rel, &[".txt", ".pdf"])?;
         let raw_path = target.to_string_lossy().to_string();
         let clean_path = raw_path.strip_prefix(r"\\?\").unwrap_or(&raw_path);
         Command::new("explorer.exe")
@@ -321,10 +453,13 @@ pub fn run() {
         config: Arc::new(RwLock::new(config)),
         is_first_run: Arc::new(AtomicBool::new(is_first_run)),
         cookie_header: Arc::new(RwLock::new(None)),
+        play_auth_user: Arc::new(RwLock::new(None)),
         auth_status: Arc::new(RwLock::new(AuthStatus::unknown())),
         cached_courses: Arc::new(RwLock::new(initial_courses)),
         task_running: Arc::new(AtomicBool::new(false)),
         cancel_flag: Arc::new(AtomicBool::new(false)),
+        download_running: Arc::new(AtomicBool::new(false)),
+        download_cancel_flag: Arc::new(AtomicBool::new(false)),
         login_mutex: Arc::new(Mutex::new(())),
     };
 
@@ -346,14 +481,18 @@ pub fn run() {
             .build()?;
 
             let app_handle = app.handle().clone();
+            let close_state = app_state.clone();
             main_win.on_window_event(move |event| {
                 if matches!(event, WindowEvent::Destroyed) {
+                    close_state.cancel_flag.store(true, Ordering::SeqCst);
+                    close_state.download_cancel_flag.store(true, Ordering::SeqCst);
                     if let Some(w) = app_handle.get_webview_window(auth::AUTH_LOGIN_LABEL) {
                         let _ = w.close();
                     }
                     if let Some(w) = app_handle.get_webview_window("auth-silent") {
                         let _ = w.close();
                     }
+                    app_handle.exit(0);
                 }
             });
 
@@ -371,8 +510,17 @@ pub fn run() {
             start_sync,
             export_selected,
             cancel_task,
+            get_asr_env_status,
+            download_asr_asset,
+            cancel_asr_download,
+            transcribe_sessions,
+            transcribe_local_file,
+            export_ppt_sessions,
+            merge_course_ppt_pdfs,
+            open_exported_pdf,
             list_exported_files,
             read_transcript,
+            read_transcripts_batch,
             save_text_file,
             reveal_in_explorer,
             open_data_folder

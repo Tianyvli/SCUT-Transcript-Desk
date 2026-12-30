@@ -81,23 +81,61 @@ pub fn annotate_sessions_with_manifest(
     for session in sessions.iter_mut() {
         if let Some(item) = manifest.items.get(&session.sub_id) {
             let file_path = output_dir.join(&item.file);
+            let is_ai = matches!(item.source.as_deref(), Some("local_asr") | Some("cloud_asr"));
             if file_path.is_file() {
-                session.export_status = "exported".to_string();
+                session.export_status = if is_ai {
+                    "ai_exported".to_string()
+                } else {
+                    "exported".to_string()
+                };
                 session.exported_file = Some(item.file.clone());
                 session.exported_at = Some(item.updated_at.clone());
+                session.source = item.source.clone();
             } else {
                 session.export_status = "missing_file".to_string();
                 session.exported_file = Some(item.file.clone());
                 session.exported_at = Some(item.updated_at.clone());
+                session.source = item.source.clone();
             }
         } else if let Some(empty_rec) = manifest.empty_checked.get(&session.sub_id) {
             session.export_status = "empty_last_time".to_string();
             session.exported_file = None;
             session.exported_at = Some(empty_rec.checked_at.clone());
+            session.source = None;
         } else {
             session.export_status = "pending".to_string();
             session.exported_file = None;
             session.exported_at = None;
+            session.source = None;
+        }
+
+        if let Some(ppt) = manifest.ppt_items.get(&session.sub_id) {
+            let ppt_path = output_dir.join(&ppt.file);
+            if ppt_path.is_file() {
+                session.ppt_status = if ppt.source.as_deref() == Some("video_frame") {
+                    "video_exported".to_string()
+                } else {
+                    "exported".to_string()
+                };
+                session.ppt_file = Some(ppt.file.clone());
+                session.ppt_page_count = Some(ppt.page_count);
+                session.ppt_exported_at = Some(ppt.updated_at.clone());
+            } else {
+                session.ppt_status = "missing_file".to_string();
+                session.ppt_file = Some(ppt.file.clone());
+                session.ppt_page_count = Some(ppt.page_count);
+                session.ppt_exported_at = Some(ppt.updated_at.clone());
+            }
+        } else if let Some(empty_ppt) = manifest.ppt_empty_checked.get(&session.sub_id) {
+            session.ppt_status = "empty_last_time".to_string();
+            session.ppt_file = None;
+            session.ppt_page_count = None;
+            session.ppt_exported_at = Some(empty_ppt.checked_at.clone());
+        } else {
+            session.ppt_status = "none".to_string();
+            session.ppt_file = None;
+            session.ppt_page_count = None;
+            session.ppt_exported_at = None;
         }
     }
 }

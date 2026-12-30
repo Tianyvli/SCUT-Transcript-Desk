@@ -1,6 +1,6 @@
 [package]
 name = "scut-transcript-desk"
-version = "2.0.0"
+version = "2.1.0"
 description = "SCUT 课次转写台 — 华南理工大学百步梯学堂课程语音转写桌面助手"
 authors = ["SCUT Transcript Desk"]
 edition = "2021"
@@ -21,14 +21,16 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip", "deflate"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls", "gzip", "deflate"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "io-util"] }
 futures = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 sha2 = "0.10"
 url = "2"
 dirs = "6"
 regex = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
 [dev-dependencies]
 tempfile = "3"

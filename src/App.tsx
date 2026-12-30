@@ -1,17 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
+import { CourseExportModal, type CourseExportTarget } from './components/CourseExportModal';
 import { CoursesView } from './components/CoursesView';
+import { LocalImportModal } from './components/LocalImportModal';
 import { ReaderView } from './components/ReaderView';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { SyncView } from './components/SyncView';
+import {
+  renderMergedCourseMarkdown,
+  type MergedCourseMarkdownOptions
+} from './utils/transcript';
 import type {
   AppConfig,
+  AsrEnvironmentStatus,
+  AsrProgressPayload,
   AuthStatus,
   BootstrapInfo,
   CourseSession,
+  DownloadProgressPayload,
   ExportedFileEntry,
   NavTab,
+  PptProgressPayload,
   SyncLogPayload,
   SyncProgressPayload,
   TranscriptDocument
@@ -32,6 +42,27 @@ const INITIAL_PROGRESS: SyncProgressPayload = {
     emptyCount: 0,
     failedCount: 0
   }
+};
+
+const INITIAL_ASR_PROGRESS: AsrProgressPayload = {
+  running: false,
+  stage: 'idle',
+  itemIndex: 0,
+  itemTotal: 0,
+  currentTitle: '',
+  percent: 0,
+  message: ''
+};
+
+const INITIAL_PPT_PROGRESS: PptProgressPayload = {
+  running: false,
+  stage: 'idle',
+  mode: 'platform',
+  itemIndex: 0,
+  itemTotal: 0,
+  currentTitle: '',
+  percent: 0,
+  message: ''
 };
 
 function applyThemeToDom(theme: AppConfig['theme']) {
@@ -59,6 +90,10 @@ export function App() {
   const [endDate, setEndDate] = useState('');
 
   const [progress, setProgress] = useState<SyncProgressPayload>(INITIAL_PROGRESS);
+  const [asrProgress, setAsrProgress] = useState<AsrProgressPayload>(INITIAL_ASR_PROGRESS);
+  const [pptProgress, setPptProgress] = useState<PptProgressPayload>(INITIAL_PPT_PROGRESS);
+  const [asrEnv, setAsrEnv] = useState<AsrEnvironmentStatus | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<DownloadProgressPayload | null>(null);
   const [logs, setLogs] = useState<SyncLogPayload[]>([]);
 
   const [courses, setCourses] = useState<CourseSession[]>([]);
@@ -67,13 +102,19 @@ export function App() {
   const [activeDoc, setActiveDoc] = useState<TranscriptDocument | null>(null);
   const [loadingDoc, setLoadingDoc] = useState(false);
 
+  const [courseExportTarget, setCourseExportTarget] = useState<CourseExportTarget | null>(null);
+  const [mergingCourse, setMergingCourse] = useState(false);
+  const [localImportOpen, setLocalImportOpen] = useState(false);
+
   const [toast, setToast] = useState<string | null>(null);
+  const lastAsrCompletedRef = useRef(0);
+  const lastPptCompletedRef = useRef(0);
 
   const notify = useCallback((message: string) => {
     setToast(message);
     window.setTimeout(() => {
       setToast((prev) => (prev === message ? null : prev));
-    }, 3200);
+    }, 3600);
   }, []);
 
   const refreshFiles = useCallback(async () => {
@@ -98,6 +139,15 @@ export function App() {
     }
   }, []);
 
+  const refreshAsrEnv = useCallback(async () => {
+    try {
+      const env = await api.getAsrEnvStatus();
+      setAsrEnv(env);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
   useEffect(() => {
     let mounted = true;
 
@@ -111,9 +161,10 @@ export function App() {
         setSidebarCollapsed(Boolean(info.config.sidebarCollapsed));
         applyThemeToDom(info.config.theme);
 
-        // Load exported files and cached course library right away (works offline!)
+        // Load exported files, cached course library, and ASR environment right away
         refreshFiles();
         refreshCachedCourses();
+        refreshAsrEnv();
 
         // Check existing cookies (no popup on launch, silent probe only)
         setAuthBusy(true);
@@ -138,6 +189,45 @@ export function App() {
           if (payload.message) notify(payload.message);
         }
       }),
+      api.onAsrProgress((payload) => {
+        setAsrProgress(payload);
+        const completed = payload.completedCount ?? 0;
+        if (payload.running && completed > lastAsrCompletedRef.current) {
+          lastAsrCompletedRef.current = completed;
+          refreshFiles();
+          refreshCachedCourses();
+        }
+        if (
+          !payload.running &&
+          (payload.stage === 'done' || payload.stage === 'cancelled' || payload.stage === 'error')
+        ) {
+          lastAsrCompletedRef.current = 0;
+          refreshFiles();
+          refreshCachedCourses();
+          if (payload.message) notify(payload.message);
+        }
+      }),
+      api.onAsrDownloadProgress((payload) => {
+        setDownloadProgress(payload);
+        if (!payload.running) {
+          refreshAsrEnv();
+          if (payload.message) notify(payload.message);
+        }
+      }),
+      api.onPptProgress((payload) => {
+        setPptProgress(payload);
+        const doneCount = (payload.completedCount ?? 0) + (payload.skippedCount ?? 0);
+        if (payload.running) {
+          if (doneCount > lastPptCompletedRef.current) {
+            lastPptCompletedRef.current = doneCount;
+            refreshCachedCourses();
+          }
+        } else {
+          lastPptCompletedRef.current = 0;
+          refreshCachedCourses();
+          if (payload.message) notify(payload.message);
+        }
+      }),
       api.onSyncLog((entry) => {
         setLogs((prev) => {
           const next = [...prev, entry];
@@ -150,7 +240,7 @@ export function App() {
       mounted = false;
       unlistenPromises.forEach((p) => p.then((fn) => fn()));
     };
-  }, [notify, refreshFiles, refreshCachedCourses]);
+  }, [notify, refreshFiles, refreshCachedCourses, refreshAsrEnv]);
 
   // Listen to OS color scheme changes when theme === 'system'
   useEffect(() => {
@@ -216,6 +306,17 @@ export function App() {
     };
   }, [activeFilePath, notify]);
 
+  const existingCourseNames = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of courses) {
+      if (c.courseTitle) set.add(c.courseTitle);
+    }
+    for (const f of files) {
+      if (f.courseTitle) set.add(f.courseTitle);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+  }, [courses, files]);
+
   const handleSaveConfig = async (nextConfig: AppConfig) => {
     try {
       const updated = await api.saveConfig(nextConfig);
@@ -225,6 +326,7 @@ export function App() {
       applyThemeToDom(updated.config.theme);
       notify('设置已保存');
       refreshFiles();
+      refreshAsrEnv();
     } catch (err) {
       notify(`保存失败：${String(err)}`);
     }
@@ -232,7 +334,10 @@ export function App() {
 
   const handlePersistDates = async (nextStart: string, nextEnd: string) => {
     if (!bootstrap || !nextStart) return;
-    if (nextStart === bootstrap.config.startDate && (nextEnd || null) === (bootstrap.config.endDate || null)) {
+    if (
+      nextStart === bootstrap.config.startDate &&
+      (nextEnd || null) === (bootstrap.config.endDate || null)
+    ) {
       return;
     }
     try {
@@ -345,6 +450,127 @@ export function App() {
     }
   };
 
+  const handleTranscribeSessions = async (sessions: CourseSession[]) => {
+    try {
+      lastAsrCompletedRef.current = 0;
+      await api.transcribeSessions(sessions);
+      notify(`已开始 AI 语音转写（共 ${sessions.length} 节）...`);
+    } catch (err) {
+      const msg = String(err);
+      notify(msg);
+      if (msg.includes('尚未安装') || msg.includes('尚未下载') || msg.includes('配置不完整')) {
+        setActiveTab('settings');
+      }
+    }
+  };
+
+  const handleTranscribeLocalFile = async (params: {
+    filePath: string;
+    courseTitle: string;
+    courseDate: string;
+    subTitle: string;
+  }) => {
+    try {
+      await api.transcribeLocalFile(params);
+      notify(`已开始 AI 转写本地文件：《${params.courseTitle}》...`);
+    } catch (err) {
+      const msg = String(err);
+      notify(msg);
+      if (msg.includes('尚未安装') || msg.includes('尚未下载') || msg.includes('配置不完整')) {
+        setActiveTab('settings');
+      }
+    }
+  };
+
+  const handleExportPptSessions = async (
+    sessions: CourseSession[],
+    mode: 'platform' | 'video_fallback' = 'platform'
+  ) => {
+    try {
+      lastPptCompletedRef.current = 0;
+      await api.exportPptSessions(sessions, mode);
+      notify(
+        mode === 'video_fallback'
+          ? `已开始从回放视频抽帧生成 PPT（共 ${sessions.length} 节）...`
+          : `已开始导出课堂 PPT 为 PDF（共 ${sessions.length} 节）...`
+      );
+    } catch (err) {
+      const msg = String(err);
+      notify(msg);
+      if (msg.includes('ffmpeg')) {
+        setActiveTab('settings');
+      }
+    }
+  };
+
+  const handleOpenPdf = async (relativePath: string) => {
+    try {
+      await api.openExportedPdf(relativePath);
+    } catch (err) {
+      notify(`打开 PDF 失败：${String(err)}`);
+    }
+  };
+
+  const handleMergeCoursePptPdfs = async (courseTitle: string, sessions: CourseSession[]) => {
+    const ready = [...sessions]
+      .filter(
+        (s) =>
+          (s.pptStatus === 'exported' || s.pptStatus === 'video_exported') && Boolean(s.pptFile)
+      )
+      .sort((a, b) => {
+        const d = a.courseDate.localeCompare(b.courseDate);
+        if (d !== 0) return d;
+        const sa = a.startSec ?? 0;
+        const sb = b.startSec ?? 0;
+        if (sa !== sb) return sa - sb;
+        return a.subId.localeCompare(b.subId);
+      });
+    if (ready.length === 0) {
+      notify('该课程目前没有已导出的 PPT PDF');
+      return;
+    }
+    const safeName = courseTitle.replace(/[<>:"/\\|?*]/g, '_').trim() || '课程';
+    try {
+      const savePath = await api.pickSaveFile(
+        `${safeName}_PPT合集_共${ready.length}节.pdf`,
+        'pdf'
+      );
+      if (!savePath) return;
+      notify(`正在无损合并 ${ready.length} 节 PPT PDF...`);
+      const res = await api.mergeCoursePptPdfs({
+        courseTitle,
+        items: ready.map((s) => ({
+          relativePath: s.pptFile!,
+          chapterLabel: s.subTitle ? `${s.subTitle}` : `${s.courseDate} 课次 #${s.subId}`
+        })),
+        targetPath: savePath
+      });
+      const mb = (res.sizeBytes / (1024 * 1024)).toFixed(2);
+      notify(
+        `已合并导出《${courseTitle}》PPT PDF（共 ${res.sessionCount} 节 · ${res.pageCount} 页 · ${mb} MB）`
+      );
+    } catch (err) {
+      notify(`合并导出 PDF 失败：${String(err)}`);
+    }
+  };
+
+  const handleDownloadAsset = async (asset: string) => {
+    try {
+      await api.downloadAsrAsset(asset);
+    } catch (err) {
+      notify(String(err));
+    }
+  };
+
+  const handleCancelDownload = async () => {
+    try {
+      await api.cancelAsrDownload();
+      notify('正在取消下载...');
+    } catch (err) {
+      notify(String(err));
+    }
+  };
+
   const handleCancel = async () => {
     try {
       await api.cancelTask();
@@ -370,6 +596,37 @@ export function App() {
     }
   };
 
+  const handleRequestCourseMerge = (courseTitle: string, relativePaths: string[]) => {
+    const unique = [...new Set(relativePaths)].filter(Boolean);
+    if (unique.length === 0) {
+      notify('该课程目前没有已导出的课次文件');
+      return;
+    }
+    setCourseExportTarget({ courseTitle, relativePaths: unique });
+  };
+
+  const handleConfirmCourseMerge = async (options: MergedCourseMarkdownOptions) => {
+    if (!courseExportTarget) return;
+    const safeName = options.courseTitle.replace(/[<>:"/\\|?*]/g, '_').trim() || '课程';
+    try {
+      const savePath = await api.pickSaveFile(`${safeName}_全课转写合集.md`, 'md');
+      if (!savePath) return;
+      setMergingCourse(true);
+      const docs = await api.readTranscriptsBatch(courseExportTarget.relativePaths);
+      const merged = renderMergedCourseMarkdown(docs, options);
+      await api.saveTextFile(savePath, merged.content);
+      setCourseExportTarget(null);
+      const summary = options.clean
+        ? `已合并导出《${options.courseTitle}》（共 ${docs.length} 节，折叠 ${merged.totalRemoved} 条重复）`
+        : `已合并导出《${options.courseTitle}》（共 ${docs.length} 节原始全文）`;
+      notify(summary);
+    } catch (err) {
+      notify(`合并导出失败：${String(err)}`);
+    } finally {
+      setMergingCourse(false);
+    }
+  };
+
   if (!bootstrap) {
     return (
       <div className="boot-screen">
@@ -377,6 +634,8 @@ export function App() {
       </div>
     );
   }
+
+  const anyTaskRunning = progress.running || asrProgress.running || pptProgress.running;
 
   return (
     <div className={`app-frame ${sidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -396,7 +655,7 @@ export function App() {
         onCycleTheme={handleCycleTheme}
         storageMode={bootstrap.storage.mode}
         appVersion={bootstrap.appVersion}
-        taskRunning={progress.running}
+        taskRunning={anyTaskRunning}
       />
 
       <main className="main-workspace">
@@ -428,11 +687,31 @@ export function App() {
             courses={courses}
             startDate={startDate}
             endDate={endDate || bootstrap.today}
-            taskRunning={progress.running}
+            taskRunning={anyTaskRunning}
             progress={progress}
+            asrProgress={asrProgress}
+            pptProgress={pptProgress}
             onScanCourses={() => handleScanCourses(false)}
             onCancel={handleCancel}
+            onDismissAsrFailures={() =>
+              setAsrProgress((prev) => ({ ...prev, failures: [], failedCount: 0 }))
+            }
+            onDismissPptFailures={() =>
+              setPptProgress((prev) => ({
+                ...prev,
+                failures: [],
+                failedCount: 0,
+                skippedCount: 0
+              }))
+            }
             onExportSelected={handleExportSelected}
+            onTranscribeSessions={handleTranscribeSessions}
+            onExportPptSessions={handleExportPptSessions}
+            onOpenPdf={handleOpenPdf}
+            onRevealFile={(rel) => api.revealInExplorer(rel).catch((e) => notify(String(e)))}
+            onMergeCoursePptPdfs={handleMergeCoursePptPdfs}
+            onOpenLocalImport={() => setLocalImportOpen(true)}
+            onExportCourseMerged={handleRequestCourseMerge}
             onOpenInReader={handleOpenInReader}
           />
         )}
@@ -443,10 +722,15 @@ export function App() {
             activePath={activeFilePath}
             document={activeDoc}
             loadingDoc={loadingDoc}
+            asrProgress={asrProgress}
+            taskRunning={anyTaskRunning}
             onSelectFile={setActiveFilePath}
             onRefreshFiles={refreshFiles}
+            onOpenLocalImport={() => setLocalImportOpen(true)}
+            onCancelTask={handleCancel}
             onRevealInExplorer={(rel) => api.revealInExplorer(rel).catch((e) => notify(String(e)))}
             onExportFormatted={handleExportFormatted}
+            onExportCourseMerged={handleRequestCourseMerge}
             onNotify={notify}
           />
         )}
@@ -455,14 +739,38 @@ export function App() {
           <SettingsView
             config={bootstrap.config}
             storage={bootstrap.storage}
-            taskRunning={progress.running}
+            asrEnv={asrEnv}
+            downloadProgress={downloadProgress}
+            taskRunning={anyTaskRunning}
             onSaveConfig={handleSaveConfig}
+            onRefreshAsrEnv={refreshAsrEnv}
+            onDownloadAsset={handleDownloadAsset}
+            onCancelDownload={handleCancelDownload}
             onPickOutputDir={handlePickOutputDir}
             onOpenOutputDir={() => api.revealInExplorer(null).catch((e) => notify(String(e)))}
             onOpenDataFolder={() => api.openDataFolder().catch((e) => notify(String(e)))}
           />
         )}
       </main>
+
+      <CourseExportModal
+        target={courseExportTarget}
+        exporting={mergingCourse}
+        onClose={() => setCourseExportTarget(null)}
+        onConfirm={handleConfirmCourseMerge}
+      />
+
+      <LocalImportModal
+        open={localImportOpen}
+        today={bootstrap.today}
+        existingCourses={existingCourseNames}
+        asrConfig={bootstrap.config.asr}
+        asrEnv={asrEnv}
+        taskRunning={anyTaskRunning}
+        onClose={() => setLocalImportOpen(false)}
+        onOpenSettings={() => setActiveTab('settings')}
+        onConfirm={handleTranscribeLocalFile}
+      />
 
       {toast && (
         <div className="toast" role="status" aria-live="polite">

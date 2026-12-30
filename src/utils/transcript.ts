@@ -126,3 +126,149 @@ export function renderMarkdown(doc: TranscriptDocument, clean: boolean, includeT
 
   return `# ${title}\n\n${meta.join('\n')}\n\n## 课堂语音转写\n\n${body}\n`;
 }
+
+export interface MergedCourseMarkdownOptions {
+  courseTitle: string;
+  order: 'asc' | 'desc';
+  clean: boolean;
+  includeTimestamps: boolean;
+  includeToc: boolean;
+}
+
+function groupLinesIntoParagraphs(lines: TranscriptLine[]): string[] {
+  const paragraphs: string[] = [];
+  let buffer: string[] = [];
+  let lastSec = lines[0]?.seconds ?? 0;
+
+  for (const line of lines) {
+    if (buffer.length >= 6 || (buffer.length > 0 && line.seconds - lastSec > 90)) {
+      paragraphs.push(buffer.join(' '));
+      buffer = [];
+    }
+    buffer.push(line.text);
+    lastSec = line.seconds;
+  }
+  if (buffer.length) paragraphs.push(buffer.join(' '));
+  return paragraphs;
+}
+
+function formatLocalNow(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatLessonHeadingLabel(doc: TranscriptDocument): string {
+  const dateStr = doc.courseDate || '未知日期';
+  const rawSub = (doc.subTitle || '').trim();
+  if (!rawSub || rawSub === dateStr) return dateStr;
+  if (doc.courseDate && rawSub.startsWith(doc.courseDate)) {
+    const rest = rawSub.slice(doc.courseDate.length).replace(/^[\s·\-_/]+/, '');
+    return rest ? `${dateStr} ${rest}` : dateStr;
+  }
+  return `${dateStr} · ${rawSub}`;
+}
+
+export function renderMergedCourseMarkdown(
+  docs: TranscriptDocument[],
+  options: MergedCourseMarkdownOptions
+): { content: string; totalRemoved: number; totalLines: number } {
+  const sorted = [...docs].sort((a, b) => {
+    const cmp =
+      (a.courseDate || '').localeCompare(b.courseDate || '') ||
+      (a.subId || '').localeCompare(b.subId || '', undefined, { numeric: true }) ||
+      a.relativePath.localeCompare(b.relativePath);
+    return options.order === 'asc' ? cmp : -cmp;
+  });
+
+  let totalRemoved = 0;
+  let totalLines = 0;
+  const prepared = sorted.map((doc) => {
+    if (options.clean) {
+      const cleaned = cleanDuplicateLines(doc.lines);
+      totalRemoved += cleaned.removedCount;
+      totalLines += cleaned.lines.length;
+      return { doc, lines: cleaned.lines };
+    }
+    totalLines += doc.lines.length;
+    return { doc, lines: doc.lines };
+  });
+
+  const dates = sorted
+    .map((d) => d.courseDate)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+  const dateRangeText =
+    dates.length > 1
+      ? `${dates[0]} 至 ${dates[dates.length - 1]}`
+      : dates[0] || '未知';
+
+  const parts: string[] = [];
+  parts.push(`# ${options.courseTitle} · 课程转写合集`);
+  parts.push('');
+  parts.push(`- **课程名称**：${options.courseTitle}`);
+  parts.push(`- **合并课次**：${sorted.length} 节`);
+  parts.push(`- **日期跨度**：${dateRangeText}`);
+  parts.push(
+    `- **整理方式**：${
+      options.clean
+        ? `智能去重整理（共折叠 ${totalRemoved} 条重叠片段）`
+        : '原始识别全文'
+    }`
+  );
+  parts.push(
+    `- **正文格式**：${
+      options.includeTimestamps ? '保留时间戳逐条列表' : '去时间戳自然分段'
+    }`
+  );
+  parts.push(`- **导出时间**：${formatLocalNow()}`);
+
+  if (options.includeToc && prepared.length > 0) {
+    parts.push('');
+    parts.push('## 课次目录');
+    parts.push('');
+    prepared.forEach(({ doc }, idx) => {
+      const n = idx + 1;
+      parts.push(`${n}. [第 ${n} 讲 · ${formatLessonHeadingLabel(doc)}](#lesson-${n})`);
+    });
+  }
+
+  prepared.forEach(({ doc, lines }, idx) => {
+    const n = idx + 1;
+
+    parts.push('');
+    parts.push('---');
+    parts.push('');
+    parts.push(`<a id="lesson-${n}"></a>`);
+    parts.push(`## 第 ${n} 讲 · ${formatLessonHeadingLabel(doc)}`);
+    parts.push('');
+
+    const metaBits = [
+      doc.courseDate ? `日期：${doc.courseDate}` : '',
+      doc.subId ? `课次 ID：\`${doc.subId}\`` : '',
+      `共 ${lines.length} 条记录`
+    ].filter(Boolean);
+    parts.push(`> ${metaBits.join(' ｜ ')}`);
+    parts.push('');
+
+    if (lines.length === 0) {
+      parts.push('_（本节暂无正文内容）_');
+    } else if (options.includeTimestamps) {
+      for (const line of lines) {
+        parts.push(
+          line.timestamp ? `- \`${line.timestamp}\` ${line.text}` : `- ${line.text}`
+        );
+      }
+    } else {
+      const paragraphs = groupLinesIntoParagraphs(lines);
+      parts.push(paragraphs.join('\n\n'));
+    }
+  });
+
+  parts.push('');
+  return {
+    content: `${parts.join('\n')}\n`,
+    totalRemoved,
+    totalLines
+  };
+}

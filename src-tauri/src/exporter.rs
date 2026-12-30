@@ -387,16 +387,44 @@ pub fn export_course(
     segments: &[Segment],
     force_overwrite: bool,
 ) -> Result<ExportOutcome, String> {
+    export_course_with_source(output_dir, manifest, course, segments, force_overwrite, None)
+}
+
+pub fn export_course_with_source(
+    output_dir: &Path,
+    manifest: &mut Manifest,
+    course: &CourseSession,
+    segments: &[Segment],
+    force_overwrite: bool,
+    source: Option<&str>,
+) -> Result<ExportOutcome, String> {
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let is_platform_write = matches!(source, None | Some("platform"));
+
+    // Protect existing AI-generated transcripts during routine incremental platform sync
+    if is_platform_write && !force_overwrite {
+        if let Some(old) = manifest.items.get(&course.sub_id) {
+            if matches!(old.source.as_deref(), Some("local_asr") | Some("cloud_asr")) {
+                let existing = output_dir.join(&old.file);
+                if existing.is_file() {
+                    manifest.empty_checked.remove(&course.sub_id);
+                    return Ok(ExportOutcome::Unchanged(existing));
+                }
+            }
+        }
+    }
+
     if segments.is_empty() {
-        manifest.empty_checked.insert(
-            course.sub_id.clone(),
-            EmptyCheckRecord {
-                course_title: course.course_title.clone(),
-                course_date: course.course_date.clone(),
-                checked_at: now,
-            },
-        );
+        if !manifest.items.contains_key(&course.sub_id) {
+            manifest.empty_checked.insert(
+                course.sub_id.clone(),
+                EmptyCheckRecord {
+                    course_title: course.course_title.clone(),
+                    course_date: course.course_date.clone(),
+                    checked_at: now,
+                },
+            );
+        }
         return Ok(ExportOutcome::Empty);
     }
     let content = render_transcript(course, segments);
@@ -423,6 +451,7 @@ pub fn export_course(
             course_title: course.course_title.clone(),
             course_date: course.course_date.clone(),
             updated_at: now,
+            source: source.map(|s| s.to_string()),
         },
     );
     Ok(ExportOutcome::Written(file))
@@ -506,6 +535,7 @@ mod tests {
     fn sample_course(sub_id: &str, title: &str, date: &str) -> CourseSession {
         CourseSession {
             sub_id: sub_id.to_string(),
+            course_id: None,
             course_title: title.to_string(),
             sub_title: String::new(),
             course_date: date.to_string(),
@@ -514,6 +544,11 @@ mod tests {
             export_status: "pending".to_string(),
             exported_file: None,
             exported_at: None,
+            source: None,
+            ppt_status: "none".to_string(),
+            ppt_file: None,
+            ppt_page_count: None,
+            ppt_exported_at: None,
         }
     }
 
@@ -653,6 +688,56 @@ mod tests {
         assert!(matches!(written_res, ExportOutcome::Written(_)));
         assert!(!reloaded.empty_checked.contains_key("99"));
         assert!(reloaded.items.contains_key("99"));
+    }
+
+    #[test]
+    fn protects_ai_transcript_from_routine_platform_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let output_dir = temp.path().join("exports");
+        let mut manifest = Manifest::default();
+        let course = sample_course("77", "机器学习", "2026-11-10");
+
+        let ai_res = export_course_with_source(
+            &output_dir,
+            &mut manifest,
+            &course,
+            &[Segment { start: Some(5.0), end: None, text: "Whisper 精准转写".to_string() }],
+            true,
+            Some("local_asr"),
+        )
+        .unwrap();
+        let ai_path = match ai_res {
+            ExportOutcome::Written(p) => p,
+            other => panic!("expected written, got {other:?}"),
+        };
+        assert_eq!(manifest.items["77"].source.as_deref(), Some("local_asr"));
+
+        // Routine platform sync (empty or different text, force_overwrite=false) must preserve AI transcript
+        let routine_empty = export_course(&output_dir, &mut manifest, &course, &[], false).unwrap();
+        assert!(matches!(routine_empty, ExportOutcome::Unchanged(_)));
+        let routine_new = export_course(
+            &output_dir,
+            &mut manifest,
+            &course,
+            &[Segment { start: Some(5.0), end: None, text: "平台低质字幕".to_string() }],
+            false,
+        )
+        .unwrap();
+        assert!(matches!(routine_new, ExportOutcome::Unchanged(_)));
+        assert!(fs::read_to_string(&ai_path).unwrap().contains("Whisper 精准转写"));
+
+        // Explicit manual force_overwrite replaces it cleanly
+        let forced = export_course(
+            &output_dir,
+            &mut manifest,
+            &course,
+            &[Segment { start: Some(5.0), end: None, text: "平台正式字幕".to_string() }],
+            true,
+        )
+        .unwrap();
+        assert!(matches!(forced, ExportOutcome::Written(_)));
+        assert!(fs::read_to_string(&ai_path).unwrap().contains("平台正式字幕"));
+        assert_eq!(manifest.items["77"].source, None);
     }
 
     #[test]
